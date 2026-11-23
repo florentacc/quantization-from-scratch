@@ -1,0 +1,22 @@
+A. Weights of Llama-2-7B (6.74 billion parameters)
+format                  bits/weight      GB
+float32                      32.000   26.96
+float16                      16.000   13.48
+int8                          8.000    6.74
+int4, groups of 32            4.500    3.79
+int4, per-channel             4.004    3.37
+
+KV cache in float16 (GB), one sequence
+model         per token     512    2048    4096    8192   32768
+Llama-2-7B       524 kB    0.27    1.07    2.15    4.29   17.18
+Llama-3-8B       131 kB    0.07    0.27    0.54    1.07    4.29
+
+B. Tiny GPT: 794,752 linear weights, 24,836 scales, 27,008 other parameters
+float32 file:             3,297,100 bytes
+int4 file (groups of 32):   569,832 bytes
+formula for the int4 file:   555,080 bytes  (the rest is the .npz header)
+linear layers alone: 4.50 bits per weight
+
+loss float32:                    1.6119
+loss int4, computed in memory:   1.6284
+loss int4, reloaded from file:   1.6284  (scales rounded to float16)
