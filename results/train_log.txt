@@ -1,0 +1,23 @@
+821,760 parameters, 1,003,855 training characters
+step     1  train 4.008  val 4.011  (4 s)
+step   500  train 1.958  val 2.027  (86 s)
+step  1000  train 1.653  val 1.816  (171 s)
+step  1500  train 1.523  val 1.726  (254 s)
+step  2000  train 1.451  val 1.655  (338 s)
+step  2500  train 1.410  val 1.619  (426 s)
+step  3000  train 1.409  val 1.610  (510 s)
+saved /home/claude/quantization-from-scratch/checkpoints/tiny_gpt.pt
+
+--- sample ---
+
+
+STER:
+Being in the gating passes the &any fings to be comment,
+Have the one heart and his claudion.
+
+CORIOLANUS:
+I will my heard back thee, for posses,
+Which swores with a heart destry abroad death!
+Is fell her grieve to say.
+This accused your hand? heard; mine not
+That desperate our honour far you
