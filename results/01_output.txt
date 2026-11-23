@@ -1,0 +1,49 @@
+Symmetric absmax quantization, N = 1,000,000 values
+
+uniform [-1, 1]
+ bits      scale   MSE measured   scale^2/12   ratio   SQNR dB
+    2    1.00000      8.329e-02    8.333e-02   0.999      6.02
+    3    0.33333      9.261e-03    9.259e-03   1.000     15.56
+    4    0.14286      1.699e-03    1.701e-03   0.999     22.93
+    5    0.06667      3.704e-04    3.704e-04   1.000     29.54
+    6    0.03226      8.667e-05    8.672e-05   0.999     35.85
+    7    0.01587      2.101e-05    2.100e-05   1.001     42.00
+    8    0.00787      5.167e-06    5.167e-06   1.000     48.09
+
+gaussian N(0, 1)
+ bits      scale   MSE measured   scale^2/12   ratio   SQNR dB
+    2    5.08574      9.634e-01    2.155e+00   0.447      0.16
+    3    1.69525      2.393e-01    2.395e-01   0.999      6.21
+    4    0.72653      4.399e-02    4.399e-02   1.000     13.56
+    5    0.33905      9.584e-03    9.580e-03   1.001     20.18
+    6    0.16406      2.242e-03    2.243e-03   1.000     26.49
+    7    0.08073      5.431e-04    5.431e-04   1.000     32.65
+    8    0.04005      1.336e-04    1.336e-04   1.000     38.74
+
+gaussian + 1 outlier (100)
+ bits      scale   MSE measured   scale^2/12   ratio   SQNR dB
+    2  100.00000      9.989e-01    8.333e+02   0.001      0.04
+    3   33.33333      9.989e-01    9.259e+01   0.011      0.04
+    4   14.28571      9.989e-01    1.701e+01   0.059      0.04
+    5    6.66667      9.957e-01    3.704e+00   0.269      0.06
+    6    3.22581      7.087e-01    8.672e-01   0.817      1.53
+    7    1.58730      2.101e-01    2.100e-01   1.001      6.81
+    8    0.78740      5.161e-02    5.167e-02   0.999     12.91
+
+SQNR slope for 'uniform [-1, 1]' (4 to 8 bits): 6.28 dB per bit
+SQNR slope for 'gaussian N(0, 1)' (4 to 8 bits): 6.28 dB per bit
+SQNR slope for 'gaussian + 1 outlier (100)' (4 to 8 bits): 3.25 dB per bit
+
+Gaussian data, 8 bits: the absmax grows with the number of samples
+         N   max |x|     scale   SQNR dB
+       100      2.98    0.0235     43.01
+     10000      4.41    0.0347     40.06
+   1000000      5.22    0.0411     38.51
+  10000000      5.20    0.0409     38.55
+
+Memory of a 4096x4096 weight matrix (scale and zero-point ignored)
+float32                                 64.0 MiB
+float16                                 32.0 MiB
+int8                                    16.0 MiB
+int4, stored as int8 (no packing)       16.0 MiB
+int4, packed                             8.0 MiB
