@@ -1,0 +1,67 @@
+821,760 parameters, 794,752 of them in linear layers (96.7 %)
+float32 baseline: loss 1.6119 nats/char, perplexity 5.012
+
+Validation loss (nats per character)
+method                               2       3       4       5       6       8
+per-tensor, absmax              4.6018  2.1929  1.7087  1.6274  1.6164  1.6123
+per-channel, absmax             3.6565  1.8190  1.6437  1.6171  1.6148  1.6119
+per-channel, MSE clip           2.5188  1.7405  1.6357  1.6177  1.6137  1.6119
+groups of 32, MSE clip          2.4788  1.7112  1.6284  1.6145  1.6119  1.6119
+GPTQ, per-channel, MSE clip     2.3309  1.6721  1.6245  1.6147  1.6125  1.6120
+GPTQ, groups of 32, MSE clip    2.2836  1.6631  1.6205  1.6141  1.6122  1.6121
+
+Perplexity
+method                               2       3       4       5       6       8
+per-tensor, absmax               99.66    8.96    5.52    5.09    5.03    5.01
+per-channel, absmax              38.72    6.17    5.17    5.04    5.03    5.01
+per-channel, MSE clip            12.41    5.70    5.13    5.04    5.02    5.01
+groups of 32, MSE clip           11.93    5.54    5.10    5.03    5.01    5.01
+GPTQ, per-channel, MSE clip      10.29    5.32    5.08    5.03    5.02    5.01
+GPTQ, groups of 32, MSE clip      9.81    5.28    5.06    5.02    5.01    5.01
+
+Sensitivity: quantize ONE kind of layer to 3 bits (per-channel, absmax)
+layers         weights     loss  increase
+attn.qkv       196,608   1.6600   +0.0481
+attn.proj       65,536   1.6348   +0.0229
+mlp.fc         262,144   1.6490   +0.0371
+mlp.proj       262,144   1.6460   +0.0341
+head             8,320   1.6437   +0.0319
+
+Samples (same seed, 200 characters)
+
+--- float32 ---
+Cannot Warwick upon him.
+
+Second Murderer:
+That is you warrant well in this poor all gains.
+
+QUEEN MARGARET:
+My lords, you to bears as for there:
+Pray your putcheed fame be is the earth.
+
+FLORIZEL:
+W
+
+--- 4 bits, GPTQ groups of 32 ---
+Cannot Were the unglenter:
+And, you come, but that you warric destining mine,
+Who long he sweets not with the wood deserved.
+
+QUEEN:
+Whom I serve them to dread; and the courts,
+And while the swife.
+
+--- 2 bits, per-channel absmax ---
+Nortuou:T ain ye uous, stoutiry, y malenge
+It ngmingLLLES:
+Wicki
+OWiWirLLLiFxyi:
+S:
+Wigain, nenesinaigrit,it:
+
+TUlyminy, tontirberisseriokerenEri:
+PkimeLy!
+
+Lut-ormycommyLy, noorigne
+
+foorelfo, symism
