@@ -1,0 +1,522 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\graphicspath{{../results/}}
+\newcommand{\qmax}{q_{\max}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Hinv}{H^{-1}}
+\setlength{\parskip}{4pt}
+
+\title{Quantization from scratch\\[4pt]\large Theory, derivations and experiments}
+\author{Florent Accaries\\ \small Polytech Nice-Sophia, Applied Mathematics and Modeling}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Large language models are usually distributed in 8-bit or 4-bit versions
+that need two to four times less memory than the 16-bit original. This report
+explains where that saving comes from and what it costs. I rebuild weight
+quantization step by step in NumPy: uniform rounding and its error model,
+clipping, per-channel and per-group scales, and a simplified version of GPTQ.
+Each step is derived, then checked numerically. I then apply everything to
+a small GPT trained on Shakespeare, and finish with a memory budget for a
+7-billion-parameter model. All numbers in this report are produced by the scripts of the
+repository (fixed seeds).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{The question and the main results}
+
+A model with $N$ parameters stored on $b$ bits takes $Nb/8$ bytes. With
+$N = 7\times 10^9$ this is 14~GB in 16-bit floats and 3.5~GB on 4 bits. The whole
+subject is therefore: how few bits can each weight get before the model stops working, and how
+should those bits be used?
+
+The short answers found in this project:
+\begin{itemize}
+\item Rounding to a uniform grid of step $\Delta$ adds a noise of variance
+      $\Delta^2/12$. Each extra bit halves $\Delta$ and gains about 6~dB of
+      signal-to-noise ratio (section~\ref{sec:rounding}).
+\item The step is set by the largest value, so a few large weights waste the
+      grid for all the others. Clipping (section~\ref{sec:clip}) and local scales
+      (section~\ref{sec:gran}) both attack this problem.
+\item The error that matters is the one on the layer output, not on the weights.
+      GPTQ uses the correlations between inputs to pick rounding directions that
+      cancel each other (section~\ref{sec:gptq}).
+\item On the small GPT, 8 bits is free with any method. At 4 bits, the loss increases by
+      0.097 nats per character with the naive method and by 0.009 with the best
+      one. At 2 bits every method fails (section~\ref{sec:lm}).
+\item For a 7B model, the weights dominate the memory; the KV cache adds 0.5~MB
+      per token of context for Llama-2-7B (section~\ref{sec:mem}).
+\end{itemize}
+
+\section{Uniform quantization}\label{sec:def}
+
+\paragraph{Symmetric scheme.} For $b$ bits, let $\qmax = 2^{b-1}-1$ (127 for
+8 bits, 7 for 4 bits). A real tensor $x$ is represented by integer codes $q$ and one
+real number, the scale $s$:
+\begin{equation}
+q = \mathrm{clip}\!\left(\mathrm{round}\!\left(\frac{x}{s}\right), -\qmax, \qmax\right),
+\qquad \hat x = s\,q .
+\end{equation}
+With the \emph{absmax} rule, $s = \max|x| / \qmax$, so no value is clipped. The
+code $-2^{b-1}$ is left unused to keep the grid symmetric around zero.
+
+\paragraph{Asymmetric scheme.} The codes are in $[0, 2^b-1]$ and an integer
+offset $z$ (the zero-point) is added:
+\begin{gather}
+s = \frac{x_{\max}-x_{\min}}{2^b-1},\qquad z = \mathrm{round}\!\left(-\frac{x_{\min}}{s}\right),\\
+q = \mathrm{clip}\!\left(\mathrm{round}\!\left(\frac{x}{s}\right)+z,\,0,\,2^b-1\right),\qquad \hat x = s\,(q-z).
+\end{gather}
+The interval $[x_{\min}, x_{\max}]$ is first extended to contain 0, so that the
+real value 0 is represented exactly. This scheme is better when the data is
+one-sided (for example after a ReLU), because the symmetric grid then wastes half
+of its codes on values that never occur. Weights are roughly centred on zero, so
+the rest of the report uses the symmetric scheme.
+
+\paragraph{Storage.} NumPy and PyTorch have no 4-bit type. A 4-bit code stored
+in an \texttt{int8} array takes a full byte, so the codes must be packed two per
+byte (low nibble, high nibble, two's complement). For a $4096\times4096$ matrix
+this gives 64~MiB in float32, 16~MiB in int8, and 8~MiB in packed int4.
+
+\section{The rounding error}\label{sec:rounding}
+
+\subsection{The $\Delta^2/12$ model}
+
+Write $\Delta = s$ for the step and $e = x-\hat x$ for the error. Without clipping,
+$e\in[-\Delta/2,\Delta/2]$. If the density of $x$ is almost constant over one
+step, then $e$ is close to uniform on this interval (the classical model of Bennett~\cite{bennett}) and
+\begin{equation}
+\E[e^2] = \frac{1}{\Delta}\int_{-\Delta/2}^{\Delta/2} e^2\,de = \frac{\Delta^2}{12}.
+\label{eq:d12}
+\end{equation}
+
+Table~\ref{tab:d12} compares this prediction with the error measured on $10^6$ samples.
+The model is accurate from 3 bits on. It fails for Gaussian data at 2 bits:
+there are only three levels and the step (5.1) is five times the standard
+deviation, so almost every value falls in the bucket of 0 and the density is far from constant over a step.
+
+\begin{table}[H]\centering
+\caption{Measured MSE divided by $\Delta^2/12$ (absmax, $10^6$ samples).}\label{tab:d12}
+\begin{tabular}{lccccccc}\toprule
+bits & 2 & 3 & 4 & 5 & 6 & 7 & 8\\\midrule
+uniform on $[-1,1]$ & 0.999 & 1.000 & 0.999 & 1.000 & 0.999 & 1.001 & 1.000\\
+Gaussian $N(0,1)$ & 0.447 & 0.999 & 1.000 & 1.001 & 1.000 & 1.000 & 1.000\\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Signal-to-noise ratio: 6 dB per bit}
+
+The signal-to-quantization-noise ratio is $\mathrm{SQNR} = 10\log_{10}\big(\E[x^2]/\E[e^2]\big)$.
+With absmax, $\Delta = \max|x|/\qmax$, and \eqref{eq:d12} gives
+\begin{equation}
+\mathrm{SQNR} = 10\log_{10}\!\left(12\,\qmax^2\,\frac{\E[x^2]}{\max|x|^2}\right)
+= 20\log_{10}\qmax + 10\log_{10}12 - 20\log_{10}\frac{\max|x|}{\sqrt{\E[x^2]}} .
+\label{eq:sqnr}
+\end{equation}
+One more bit roughly doubles $\qmax$, which adds $20\log_{10}2 = 6.02$~dB.
+The slope measured between 4 and 8 bits is 6.28~dB per bit, slightly more,
+because $\qmax = 2^{b-1}-1$ is not exactly a power of two:
+$20\log_{10}(127/7)/4 = 6.29$.
+
+The last term of \eqref{eq:sqnr} is the important one in practice. It is the
+ratio between the largest value and the typical value (the crest factor). For
+uniform data it is $\sqrt3$, and \eqref{eq:sqnr} becomes $20\log_{10}(2\qmax)$,
+i.e.\ 48.1~dB at 8 bits. For the Gaussian sample the largest value is $5.2\sigma$ and the
+SQNR is 38.7~dB: almost 10~dB are lost only because the grid has to reach a
+few rare large values.
+
+\begin{figure}[H]\centering
+\includegraphics[width=.49\linewidth]{01_mse_vs_model.png}
+\includegraphics[width=.49\linewidth]{01_sqnr_vs_bits.png}
+\caption{Left: measured MSE against $\Delta^2/12$. Right: SQNR of per-tensor absmax quantization.}
+\end{figure}
+
+\subsection{Two consequences of using the maximum}
+
+\paragraph{The grid gets coarser as the tensor gets bigger.} The maximum of $n$
+Gaussian samples grows roughly like $\sigma\sqrt{2\ln n}$. Measured at 8 bits:
+43.0~dB for $n=100$ (max $2.98\sigma$), 40.1~dB for $n=10^4$ ($4.41\sigma$) and
+38.5~dB for $n=10^6$ ($5.22\sigma$).
+
+\paragraph{One outlier is enough.} Replacing a single value among $10^6$ by 100
+changes the step from 0.73 to 14.3 at 4 bits. Every normal value is then rounded
+to 0: the measured MSE is 0.9989, which is the variance of the data, and the
+SQNR is 0.04~dB instead of 13.6~dB. Even at 8 bits the outlier costs 26~dB
+(12.9 instead of 38.7). This is the mechanism behind the difficulties reported
+for 8-bit quantization of large transformers, which have a few
+outlier dimensions~\cite{dettmers}.
+
+\section{Clipping}\label{sec:clip}
+
+Instead of letting the grid reach the maximum, one can saturate at a
+threshold $c<\max|x|$. Values beyond $c$ are then represented by $\pm c$ (clipping
+error), but the step $\Delta = c/\qmax$ is smaller for everything else.
+
+For $x\sim N(0,1)$, with $\varphi$ the density and $Q(c)=P(x>c)$, the error is the
+sum of two terms:
+\begin{equation}
+\mathrm{MSE}(c) \;\approx\; \underbrace{\frac{c^2}{12\,\qmax^2}\,\big(1-2Q(c)\big)}_{\text{rounding}}
+\;+\; \underbrace{2\,\E\big[(x-c)^2\,\mathbf 1_{x>c}\big]}_{\text{clipping}} .
+\end{equation}
+The clipping term has a closed form. Using $\int_c^\infty x\varphi = \varphi(c)$
+and $\int_c^\infty x^2\varphi = c\varphi(c)+Q(c)$ (integration by parts),
+\begin{equation}
+\E\big[(x-c)^2\,\mathbf 1_{x>c}\big] = \int_c^\infty (x^2-2cx+c^2)\varphi(x)\,dx
+= (1+c^2)\,Q(c) - c\,\varphi(c).
+\end{equation}
+The rounding term grows like $c^2$ while the clipping term decays like a Gaussian tail,
+so there is an optimum, which moves to the right when bits are added
+(figure~\ref{fig:clip}). Table~\ref{tab:clip} gives the measured optimum:
+at 4 bits it is $2.5\sigma$, and clipping there gains 5.2~dB over absmax,
+almost a full bit.
+
+\begin{table}[H]\centering
+\caption{Gaussian data, $10^6$ samples (absmax $=5.01\sigma$). Best threshold on a grid of step 0.05.}\label{tab:clip}
+\begin{tabular}{lccccccc}\toprule
+bits & 2 & 3 & 4 & 5 & 6 & 7 & 8\\\midrule
+best $c$, measured & 1.20 & 1.95 & 2.50 & 2.90 & 3.30 & 3.65 & 4.00\\
+best $c$, model & 1.25 & 1.95 & 2.45 & 2.90 & 3.25 & 3.60 & 3.90\\
+SQNR at best $c$ (dB) & 7.19 & 13.28 & 18.88 & 24.28 & 29.62 & 34.94 & 40.30\\
+gain over absmax (dB) & 7.01 & 6.93 & 5.18 & 3.95 & 2.99 & 2.14 & 1.42\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.49\linewidth]{02_clipping_tradeoff.png}
+\includegraphics[width=.49\linewidth]{02_two_noise_terms.png}
+\caption{Left: measured MSE (solid) and model (dashed) against the threshold. Right: the two terms at 4 bits.}\label{fig:clip}
+\end{figure}
+
+Real weights are not exactly Gaussian, so in the code the threshold is not taken
+from a formula. For every group of weights, 36 ratios between 0.30 and 1.00 of the
+absmax are tried and the one with the smallest squared error is kept (``MSE clip''). Since
+the ratio 1.00 is in the list, this can never be worse than absmax on the weight error.
+
+\section{Where to put the scales}\label{sec:gran}
+
+A weight matrix $W\in\mathbb R^{m\times n}$ ($m$ outputs, $n$ inputs) can be
+quantized with:
+\begin{itemize}
+\item one scale for the whole matrix (per-tensor);
+\item one scale per row, i.e.\ per output neuron (per-channel);
+\item one scale per group of $g$ consecutive weights in a row (per-group).
+\end{itemize}
+A scale only has to reach the maximum of its own group, so smaller groups give
+smaller steps. The price is that the scales must be stored. With scales on 16 bits,
+the cost per weight is
+\begin{equation}
+b_{\text{eff}} = b + \frac{16}{g}.
+\label{eq:bpw}
+\end{equation}
+For $g=32$ and $b=4$ this is 4.5 bits per weight. This is why a ``4-bit'' file is
+larger than $N/2$ bytes.
+
+\paragraph{Test matrix.} $256\times1024$ Gaussian weights; each row is multiplied
+by a log-normal factor ($\sigma=1$), and 0.1\,\% of the weights are multiplied by 10.
+This matrix is built to have different ranges per row and some outliers; the real
+check on trained weights is in section~\ref{sec:lm}.
+
+\begin{table}[H]\centering
+\caption{SQNR (dB) on the synthetic matrix.}\label{tab:gran}
+\begin{tabular}{lccccccc}\toprule
+bits & 2 & 3 & 4 & 5 & 6 & 7 & 8\\\midrule
+per-tensor, absmax & 0.4 & 0.6 & 2.1 & 3.8 & 5.9 & 8.5 & 12.4\\
+per-channel, absmax & 0.9 & 2.4 & 6.5 & 13.0 & 19.5 & 25.5 & 31.6\\
+per-channel, MSE clip & 2.1 & 7.3 & 10.7 & 14.4 & 19.8 & 25.6 & 31.6\\
+groups of 32, absmax & 4.0 & 12.1 & 18.2 & 24.7 & 31.1 & 37.4 & 43.4\\
+groups of 32, MSE clip & 7.7 & 13.1 & 18.6 & 24.9 & 31.1 & 37.4 & 43.4\\\bottomrule
+\end{tabular}
+\end{table}
+
+Three observations from table~\ref{tab:gran}. First, per-tensor quantization is
+unusable here: one scale cannot serve rows whose ranges differ by an order of magnitude.
+Second, clipping helps at low bit widths and does nothing at 8 bits, as predicted
+by table~\ref{tab:clip}. Third, clipping helps much less once the groups are
+small (0.4~dB at 4 bits for groups of 32, against 4.2~dB per channel): a group of
+32 values rarely contains an outlier, and when it does, only 32 weights pay for it.
+
+\paragraph{Bits for codes or bits for scales?} At 4 bits with the MSE clip, the
+SQNR goes from 10.7~dB (per-channel, 4.02 bits per weight) to 18.6~dB (groups of
+32, 4.5 bits) and 20.6~dB (groups of 16, 5.0 bits). For comparison, 5-bit
+per-channel quantization costs 5.02 bits per weight and reaches 14.4~dB. On this matrix,
+spending the extra bit on scales is better than spending it on codes. This
+depends on how irregular the matrix is: on perfectly Gaussian weights, the extra
+code bit would win.
+
+\begin{figure}[H]\centering
+\includegraphics[width=.55\linewidth]{02_granularity.png}
+\caption{SQNR against bits for the five configurations.}
+\end{figure}
+
+\section{Minimising the output error: GPTQ}\label{sec:gptq}
+
+\subsection{The layer-wise objective}
+
+Until now the goal was a small error on the weights. But a linear layer is
+used as $y = Wx$, and what the next layer sees is $y$. Given $N$ calibration
+inputs stacked in $X\in\mathbb R^{N\times n}$, the natural objective is
+\begin{equation}
+\min_{\hat W \text{ on the grid}} \; \big\|XW^\top - X\hat W^\top\big\|_F^2
+= \sum_{i=1}^m (w_i-\hat w_i)^\top H\,(w_i-\hat w_i), \qquad H = X^\top X ,
+\end{equation}
+where $w_i$ is row $i$ of $W$. The rows are independent and all share the same
+matrix $H$ (it is the Hessian of the objective, up to a factor 2). If the inputs
+are uncorrelated with equal variance, $H\propto I$ and the objective is the weight error:
+round-to-nearest (RTN) is then optimal. Otherwise the cross terms
+$H_{jk}\,\delta_j\delta_k$ allow the error on weight $j$ to be cancelled by a
+deliberate error on weight $k$. The exact problem is a
+combinatorial least-squares problem, so GPTQ~\cite{gptq} uses a greedy method.
+
+\subsection{The compensation step}
+
+Take one row $w$ and suppose that coordinate $j$ is rounded to $q_j$. We look for the change
+$\delta$ of the whole row that minimises the increase of the objective, under
+the constraint that coordinate $j$ lands on $q_j$:
+\begin{equation}
+\min_\delta\ \tfrac12\,\delta^\top H\delta \quad\text{subject to}\quad e_j^\top\delta = q_j-w_j .
+\end{equation}
+The Lagrangian $\tfrac12\delta^\top H\delta - \lambda\,(e_j^\top\delta - (q_j-w_j))$
+gives $H\delta = \lambda e_j$, so $\delta = \lambda \Hinv e_j$. The constraint
+fixes $\lambda = (q_j-w_j)/[\Hinv]_{jj}$, hence
+\begin{equation}
+\delta = -\,\frac{w_j-q_j}{[\Hinv]_{jj}}\;\Hinv e_j ,
+\qquad
+\tfrac12\,\delta^\top H\delta = \frac{(w_j-q_j)^2}{2\,[\Hinv]_{jj}} .
+\label{eq:obs}
+\end{equation}
+This is the Optimal Brain Surgeon formula~\cite{obs}, used here for rounding
+instead of pruning~\cite{obc}. In words: after rounding weight $j$, every other weight $k$ is
+moved by $-(w_j-q_j)\,[\Hinv]_{jk}/[\Hinv]_{jj}$.
+
+\subsection{Doing it for all columns: a Cholesky factorisation}
+
+Once coordinate $j$ is fixed, it must not move again, so the next step has to use
+the inverse Hessian of the remaining coordinates $F$ only. The block-inverse identity gives it
+without a new inversion:
+\begin{equation}
+\big(H_{FF}\big)^{-1} = [\Hinv]_{FF} - \frac{[\Hinv]_{Fj}\,[\Hinv]_{jF}}{[\Hinv]_{jj}} .
+\label{eq:elim}
+\end{equation}
+This is one step of Gaussian elimination on $\Hinv$. GPTQ quantizes the columns
+in the fixed order $1,\dots,n$ (the same order for all rows, which is what allows
+all rows to be treated at once). Repeating \eqref{eq:elim} in that order is exactly
+the Cholesky algorithm: if $\Hinv = U^\top U$ with $U$ upper triangular, then
+row $j$ of the matrix obtained after eliminating coordinates $1,\dots,j-1$ is
+$U_{jj}\,U_{j,\cdot}$. The update \eqref{eq:obs} becomes
+\begin{equation}
+w_k \leftarrow w_k - \frac{w_j-q_j}{U_{jj}}\,U_{jk}\qquad (k>j).
+\end{equation}
+So the algorithm is: compute $H$, add a damping term $\lambda I$ with
+$\lambda = 0.01\cdot\mathrm{mean}(\mathrm{diag}\,H)$ (otherwise $H$ can be singular when there
+are few samples), compute $U$ once, then for $j=1,\dots,n$ round column $j$ and
+apply the update to the columns on its right. The cost is $O(n^3)$ for the factorisation
+and $O(mn^2)$ for the updates. The scales are computed beforehand from the original weights, so RTN and GPTQ
+use the same grid and differ only in which grid point they choose.
+
+Compared with the paper, my version leaves out the block-wise (``lazy'') updates,
+which only make the algorithm faster.
+
+\subsection{Check on one layer}
+
+Layer with 256 inputs and 64 outputs, Gaussian weights. The inputs follow an
+AR(1) process over the features: neighbouring inputs have correlation $\rho$. The error is the
+relative output error $\|X(W-\hat W)^\top\|^2/\|XW^\top\|^2$, measured on 4096 inputs
+that were not used to compute $H$.
+
+\begin{table}[H]\centering
+\caption{RTN against GPTQ, $\rho=0.9$, 4096 calibration samples, per-channel absmax grid.}
+\begin{tabular}{lccccccc}\toprule
+bits & 2 & 3 & 4 & 5 & 6 & 7 & 8\\\midrule
+output error, RTN ($\times10^{-3}$) & 682 & 90.6 & 15.8 & 3.53 & 0.808 & 0.203 & 0.0465\\
+output error, GPTQ ($\times10^{-3}$) & 147 & 16.7 & 3.08 & 0.670 & 0.156 & 0.0377 & 0.0093\\
+ratio & 4.7 & 5.4 & 5.1 & 5.3 & 5.2 & 5.4 & 5.0\\\bottomrule
+\end{tabular}
+\end{table}
+
+GPTQ divides the output error by about 5 at every bit width, which is worth a bit
+more than one extra bit (one bit divides the error by 4). At the same time its
+error on the weights is \emph{larger} than RTN's (at 4 bits, MSE of 0.0283
+against 0.0159). This is expected: RTN is the minimiser of the weight error, and
+GPTQ trades it for errors that cancel in the output.
+
+\begin{table}[H]\centering
+\caption{Top: effect of the input correlation (4 bits). Bottom: effect of the calibration set size (4 bits, $\rho=0.9$).}
+\begin{tabular}{lcccc}\toprule
+$\rho$ & 0 & 0.5 & 0.9 & 0.99\\\midrule
+RTN / GPTQ & 0.97 & 1.28 & 5.00 & 42.6\\\bottomrule
+\end{tabular}\\[6pt]
+\begin{tabular}{lccccc}\toprule
+samples & 32 & 128 & 256 & 1024 & 4096\\\midrule
+RTN / GPTQ & 1.66 & 2.45 & 3.21 & 4.71 & 5.13\\\bottomrule
+\end{tabular}
+\end{table}
+
+The gain comes entirely from the correlations: none at $\rho=0$ (GPTQ is even 3\,\%
+worse there, because it fits the sampling noise of $H$), a factor 43 at $\rho=0.99$.
+The method also works with fewer samples than inputs (32 samples for 256 inputs)
+thanks to the damping, but the gain increases with the number of samples.
+
+\begin{figure}[H]\centering
+\includegraphics[width=.55\linewidth]{03_gptq_vs_rtn.png}
+\caption{Relative output error on held-out inputs.}
+\end{figure}
+
+\section{A real language model}\label{sec:lm}
+
+\subsection{Setup}
+
+The model is a small GPT (decoder-only transformer) written in PyTorch:
+4 layers, 4 heads, width 128, context of 128 characters, 821{,}760 parameters.
+It is trained on Tiny Shakespeare (1.1 million characters, character-level
+vocabulary of 65 symbols, last 10\,\% kept for validation) for 3000 steps of AdamW,
+about 8.5 minutes on 2 CPU cores. The metric is the validation loss
+$L$, the mean cross-entropy in nats per character, over the whole validation set;
+the perplexity is $e^{L}$. The float32 model has $L=1.6119$ (perplexity 5.01).
+
+Only the weights of the linear layers are quantized (794{,}752 weights, 96.7\,\% of
+the parameters). Embeddings and LayerNorm parameters stay in float32, and
+activations are not quantized. For GPTQ, the Hessians are computed from
+128 windows of the training set, and the layers are processed in the order of the
+forward pass, so that each layer is calibrated on the inputs produced by the
+already-quantized layers before it.
+
+\subsection{Results}
+
+\begin{table}[H]\centering
+\caption{Validation loss (nats per character). Float32 baseline: 1.6119.}\label{tab:lm}
+\begin{tabular}{lcccccc}\toprule
+bits & 2 & 3 & 4 & 5 & 6 & 8\\\midrule
+per-tensor, absmax & 4.602 & 2.193 & 1.709 & 1.627 & 1.616 & 1.612\\
+per-channel, absmax & 3.657 & 1.819 & 1.644 & 1.617 & 1.615 & 1.612\\
+per-channel, MSE clip & 2.519 & 1.741 & 1.636 & 1.618 & 1.614 & 1.612\\
+groups of 32, MSE clip & 2.479 & 1.711 & 1.628 & 1.615 & 1.612 & 1.612\\
+GPTQ, per-channel, MSE clip & 2.331 & 1.672 & 1.625 & 1.615 & 1.613 & 1.612\\
+GPTQ, groups of 32, MSE clip & 2.284 & 1.663 & 1.621 & 1.614 & 1.612 & 1.612\\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{8 bits} costs nothing, whatever the method (at most $+0.0004$).
+\item \textbf{4 bits}: the increase goes from $+0.097$ (per-tensor) to $+0.032$
+      (per-channel), $+0.017$ (groups of 32 with clipping) and $+0.009$ (GPTQ with
+      groups). Each idea of the previous sections helps, in the order the theory suggests,
+      and together they divide the damage by 11.
+\item \textbf{3 bits}: GPTQ matters most here ($+0.051$ against $+0.099$ for the same
+      grid without it).
+\item \textbf{2 bits}: nothing works. The best loss is 2.28 (perplexity 9.8 instead of
+      5.0), and the text generated by the naive 2-bit model is no longer made of words.
+      Three levels per weight are not enough for post-training methods; getting there
+      would require retraining the model with quantization in the loop, which I did not do.
+\item From 6 bits on, the differences between methods are below 0.005 and I would not
+      rank the methods on them.
+\end{itemize}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.6\linewidth]{04_loss_vs_bits.png}
+\caption{Loss increase over float32.}
+\end{figure}
+
+\paragraph{Which layers are sensitive?} Quantizing a single kind of layer to 3
+bits (per-channel absmax) increases the loss by $+0.048$ for the query/key/value
+matrices (196{,}608 weights), $+0.023$ for the attention output projections (65{,}536),
+$+0.037$ and $+0.034$ for the two MLP matrices (262{,}144 each), and $+0.032$ for the
+output head, which has only 8{,}320 weights. Per weight, the head is by far the most
+sensitive layer: it would be the first candidate to keep at a higher precision.
+
+\paragraph{Limits of this experiment.} The model is tiny, character-level, and
+trained with one seed. Its weights are probably better behaved than those of a model
+with billions of parameters, so the absolute numbers should not be transferred to
+large models; the ordering of the methods is what I trust.
+
+\section{Where the RAM goes}\label{sec:mem}
+
+\subsection{Weights}
+
+The weights take $N\,b_{\text{eff}}/8$ bytes, with $b_{\text{eff}}$ from \eqref{eq:bpw}.
+For Llama-2-7B ($N=6.74\times10^9$):
+
+\begin{table}[H]\centering
+\begin{tabular}{lccccc}\toprule
+format & float32 & float16 & int8 & int4, groups of 32 & int4, per-channel\\\midrule
+bits per weight & 32 & 16 & 8 & 4.5 & 4.004\\
+size (GB) & 26.96 & 13.48 & 6.74 & 3.79 & 3.37\\\bottomrule
+\end{tabular}
+\end{table}
+
+This is the answer to ``why so much RAM'': nothing subtle, just the number of
+parameters times the size of each one. All the weights are needed for every
+token, so they have to stay in memory.
+
+\subsection{KV cache}
+
+When generating token $t$, attention needs the keys and values of all previous
+tokens in every layer. They are stored instead of being recomputed. With $L$
+layers, key/value width $d_{kv}$ and $T$ tokens in float16 (2 bytes):
+\begin{equation}
+\text{KV cache} = 2\cdot L\cdot T\cdot d_{kv}\cdot 2\ \text{bytes}.
+\end{equation}
+For Llama-2-7B ($L=32$, $d_{kv}=4096$) this is 524~kB per token: 2.15~GB for its
+full context of 4096 tokens. This part does not shrink when the weights are quantized, so
+with 4-bit weights (3.8~GB) the cache is more than a third of the total.
+Models with grouped-query attention~\cite{gqa} share keys and values between heads:
+Llama-3-8B has 32 heads but 8 key/value heads, so $d_{kv}=1024$ and the cache is
+four times smaller (131~kB per token, 1.07~GB for 8192 tokens).
+
+\begin{figure}[H]\centering
+\includegraphics[width=.6\linewidth]{05_memory_7b.png}
+\caption{Llama-2-7B: weights and KV cache for a context of 4096 tokens.}
+\end{figure}
+
+The activations of the current forward pass also take memory, but for a single
+sequence they are small compared with the two terms above, and I did not model them.
+
+\subsection{A real 4-bit file}
+
+To check the accounting on a real case, the small GPT is exported with 4-bit
+codes packed two per byte, groups of 32, and scales in float16. The file is
+569{,}832 bytes against 3{,}297{,}100 for float32, a ratio of 5.8. The formula
+($794{,}752\times 0.5$ bytes of codes, $24{,}836\times2$ bytes of scales, $27{,}008\times4$ bytes of
+unquantized parameters) predicts 555{,}080 bytes; the rest is the header of the file format.
+The ratio is 5.8 and not 8 because of the scales and of the parameters left in float32.
+After reloading from the file, the loss is 1.6284, identical to the value computed in memory.
+
+\section{What is not covered}
+
+\begin{itemize}
+\item \textbf{Speed.} Here the weights are converted back to floats before every
+      computation, so nothing is faster. Real runtimes compute directly on the
+      packed integers.
+\item \textbf{Activation quantization}, needed for integer-only inference~\cite{jacob}.
+\item \textbf{Quantization-aware training}, which is the usual way to go below 3 bits.
+\item \textbf{Non-uniform grids} and mixed precision (more bits for sensitive layers).
+\item \textbf{A large model.} The natural next step is to run the same code on GPT-2
+      and see whether the outlier problem of section~\ref{sec:rounding} shows up.
+\end{itemize}
+A good general reference for all of this is the white paper by Nagel et al.~\cite{nagel}.
+
+\begin{thebibliography}{9}\small
+\bibitem{bennett} W. R. Bennett. Spectra of quantized signals. \emph{Bell System Technical Journal}, 1948.
+\bibitem{obs} B. Hassibi, D. Stork. Second order derivatives for network pruning: Optimal Brain Surgeon. \emph{NeurIPS}, 1993.
+\bibitem{jacob} B. Jacob et al. Quantization and training of neural networks for efficient integer-arithmetic-only inference. \emph{CVPR}, 2018.
+\bibitem{nagel} M. Nagel et al. A white paper on neural network quantization. arXiv:2106.08295, 2021.
+\bibitem{dettmers} T. Dettmers et al. LLM.int8(): 8-bit matrix multiplication for transformers at scale. arXiv:2208.07339, 2022.
+\bibitem{obc} E. Frantar, D. Alistarh. Optimal Brain Compression. arXiv:2208.11580, 2022.
+\bibitem{gptq} E. Frantar et al. GPTQ: accurate post-training quantization for generative pre-trained transformers. arXiv:2210.17323, 2022.
+\bibitem{gqa} J. Ainslie et al. GQA: training generalized multi-query transformer models from multi-head checkpoints. arXiv:2305.13245, 2023.
+\end{thebibliography}
+
+\end{document}
