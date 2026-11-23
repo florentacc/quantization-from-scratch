@@ -1,0 +1,24 @@
+Relative output error on held-out inputs, correlation 0.9, 4096 calibration samples
+ bits         RTN        GPTQ   ratio  weight MSE RTN  weight MSE GPTQ
+    2   6.815e-01   1.466e-01    4.65       6.536e-01        1.211e+00
+    3   9.055e-02   1.665e-02    5.44       8.783e-02        1.548e-01
+    4   1.580e-02   3.081e-03    5.13       1.593e-02        2.834e-02
+    5   3.534e-03   6.701e-04    5.27       3.485e-03        6.200e-03
+    6   8.075e-04   1.563e-04    5.17       8.162e-04        1.452e-03
+    7   2.032e-04   3.765e-05    5.40       1.987e-04        3.550e-04
+    8   4.651e-05   9.311e-06    4.99       4.871e-05        8.613e-05
+
+Effect of the input correlation (4 bits, 4096 calibration samples)
+   rho         RTN        GPTQ   ratio
+   0.0   1.576e-02   1.628e-02    0.97
+   0.5   1.559e-02   1.222e-02    1.28
+   0.9   1.570e-02   3.142e-03    5.00
+  0.99   1.668e-02   3.919e-04   42.56
+
+Effect of the number of calibration samples (4 bits, rho = 0.9, 256 inputs)
+ samples         RTN        GPTQ   ratio
+      32   1.580e-02   9.538e-03    1.66
+     128   1.580e-02   6.451e-03    2.45
+     256   1.580e-02   4.922e-03    3.21
+    1024   1.580e-02   3.352e-03    4.71
+    4096   1.580e-02   3.081e-03    5.13
